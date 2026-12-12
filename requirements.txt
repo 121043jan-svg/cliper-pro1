@@ -1,5 +1,6 @@
 streamlit
 yt-dlp
+pytubefix
 faster-whisper
 google-genai
 opencv-python-headless
