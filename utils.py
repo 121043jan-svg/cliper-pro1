@@ -4,13 +4,13 @@ from pytubefix import YouTube
 from faster_whisper import WhisperModel
 from google import genai
 import cv2
-import subprocess, os, glob, json, re
+import subprocess, os, glob, json, re, urllib.request
 
 def load_whisper_model():
-    return WhisperModel("tiny", device="cpu", compute_type="int8", cpu_threads=4)
+    return WhisperModel("tiny", device="cpu", compute_type="int8", cpu_threads=2)
 
 def bersihkan_file_lama():
-    pola = ["klip_*.mp4", "raw_klip_*.mp4", "sub_*.srt", "video.mp4", "audio_saja.*", "vid_fb.mp4", "aud_fb.m4a"]
+    pola = ["klip_*.mp4", "raw_klip_*.mp4", "sub_*.srt", "video.mp4", "audio_saja.*"]
     for p in pola:
         for f in glob.glob(p):
             try:
@@ -23,8 +23,8 @@ def _base_ydl_opts(cookie_file=None):
         "quiet": True,
         "no_warnings": True,
         "nocheckcertificate": True,
-        "retries": 3,
-        "fragment_retries": 3,
+        "retries": 2,
+        "fragment_retries": 2,
         "concurrent_fragment_downloads": 4,
         "geo_bypass": True,
         "extractor_args": {
@@ -40,38 +40,75 @@ def _base_ydl_opts(cookie_file=None):
         opts["cookiefile"] = cookie_file
     return opts
 
-def download_audio_dulu(url, cookie_file=None):
-    try:
-        ydl_opts = _base_ydl_opts(cookie_file)
-        ydl_opts.update({
-            "format": "worstaudio[ext=m4a]/bestaudio[ext=m4a]/bestaudio",
-            "outtmpl": "audio_saja.%(ext)s",
-        })
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            judul = info.get("title", "Video YouTube")
-            file_audio = ydl.prepare_filename(info)
-            if os.path.exists(file_audio):
-                return judul, file_audio
-    except Exception:
-        pass
+def ambil_transkrip_youtube_instan(url, cookie_file=None):
+    """Ambil subtitle bawaan YouTube dalam < 1 detik tanpa perlu Whisper!"""
+    ydl_opts = _base_ydl_opts(cookie_file)
+    ydl_opts.update({
+        "skip_download": True,
+        "writesubtitles": True,
+        "writeautomaticsub": True,
+        "subtitleslangs": ["id", "en"],
+    })
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+        judul = info.get("title", "Video YouTube")
 
-    yt = YouTube(url, use_po_token=True)
-    a_stream = yt.streams.filter(only_audio=True).order_by("abr").asc().first()
-    if not a_stream:
-        raise RuntimeError("Gagal mengambil audio YouTube. Coba upload cookies.txt atau upload video MP4.")
-    a_stream.download(filename="audio_saja.m4a")
-    return yt.title, "audio_saja.m4a"
+        subs = info.get("subtitles") or {}
+        auto_subs = info.get("automatic_captions") or {}
+
+        # Cari bahasa Indonesia dulu, lalu Inggris
+        sub_url = None
+        for lang in ["id", "en"]:
+            for sumber in [subs, auto_subs]:
+                if lang in sumber:
+                    for fmt in sumber[lang]:
+                        if fmt.get("ext") == "json3":
+                            sub_url = fmt.get("url")
+                            break
+                if sub_url:
+                    break
+            if sub_url:
+                break
+
+        if sub_url:
+            req = urllib.request.urlopen(sub_url, timeout=10)
+            data = json.loads(req.read().decode("utf-8"))
+            segments = []
+            for ev in data.get("events", []):
+                if "segs" in ev and "tStartMs" in ev:
+                    start_s = ev["tStartMs"] / 1000.0
+                    dur_s = ev.get("dDurationMs", 2000) / 1000.0
+                    teks = "".join(s.get("utf8", "") for s in ev["segs"]).strip()
+                    teks = re.sub(r"\s+", " ", teks)
+                    if teks and teks != "\n":
+                        segments.append({
+                            "start": start_s,
+                            "end": start_s + dur_s,
+                            "text": teks
+                        })
+            if len(segments) > 5:
+                return judul, segments
+
+    return judul, None
+
+def download_audio_fallback(url, cookie_file=None):
+    ydl_opts = _base_ydl_opts(cookie_file)
+    ydl_opts.update({
+        "format": "worstaudio[ext=m4a]/bestaudio[ext=m4a]/bestaudio",
+        "outtmpl": "audio_saja.%(ext)s",
+    })
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        return ydl.prepare_filename(info)
 
 def download_potongan_video(url, start_sec, end_sec, output_path, cookie_file=None):
-    # Hanya download detik yang dibutuhkan saja (jauh lebih cepat dari download 1 video full)
     try:
         ydl_opts = _base_ydl_opts(cookie_file)
         ydl_opts.update({
-            "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best",
+            "format": "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best[height<=720][ext=mp4]/best",
             "outtmpl": output_path,
             "merge_output_format": "mp4",
-            "download_ranges": download_range_func(None, [(max(0, start_sec - 1), end_sec + 1)]),
+            "download_ranges": download_range_func(None, [(max(0, start_sec - 0.5), end_sec + 0.5)]),
             "force_keyframes_at_cuts": True,
         })
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -83,8 +120,21 @@ def download_potongan_video(url, start_sec, end_sec, output_path, cookie_file=No
     return False
 
 def download_video_full_fallback(url, cookie_file=None):
+    try:
+        ydl_opts = _base_ydl_opts(cookie_file)
+        ydl_opts.update({
+            "format": "best[height<=480][ext=mp4]/best[height<=720][ext=mp4]/best",
+            "outtmpl": "video.mp4",
+        })
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([url])
+        if os.path.exists("video.mp4"):
+            return
+    except Exception:
+        pass
+
     yt = YouTube(url, use_po_token=True)
-    p_stream = yt.streams.filter(progressive=True, file_extension="mp4").order_by("resolution").desc().first()
+    p_stream = yt.streams.filter(progressive=True, file_extension="mp4").order_by("resolution").asc().first()
     if p_stream:
         p_stream.download(filename="video.mp4")
         return
@@ -125,18 +175,17 @@ def deteksi_posisi_wajah_cepat(video_path, start_sec=0.0, end_sec=None):
     titik_x = []
     durasi = max(1.0, end_sec - start_sec)
 
-    # Cukup cek 3 sampel titik dan perkecil frame saat deteksi agar super cepat
-    for i in range(3):
-        cap.set(cv2.CAP_PROP_POS_MSEC, (start_sec + (durasi * i / 3)) * 1000)
+    for i in range(2):
+        cap.set(cv2.CAP_PROP_POS_MSEC, (start_sec + (durasi * (i + 1) / 3)) * 1000)
         ret, frame = cap.read()
         if not ret:
             continue
-        small = cv2.resize(frame, (0, 0), fx=0.5, fy=0.5)
+        small = cv2.resize(frame, (0, 0), fx=0.4, fy=0.4)
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         faces = face_cascade.detectMultiScale(gray, scaleFactor=1.2, minNeighbors=4)
         if len(faces) > 0:
             x, y, w, h = max(faces, key=lambda b: b[2] * b[3])
-            titik_x.append((x + w // 2) * 2)
+            titik_x.append(int((x + w // 2) / 0.4))
     cap.release()
 
     if titik_x:
@@ -151,8 +200,8 @@ def cari_klip_gemini(segments, tema, jumlah_klip, api_key):
     transkrip = "\n".join([f"[{s['start']:.1f} - {s['end']:.1f}] {s['text']}" for s in segments])
     prompt = f"""
     Kamu editor video viral (TikTok/Reels/Shorts). Pilih {jumlah_klip} momen terbaik bertema '{tema}'.
-    Syarat: Durasi 20-50 detik, mulai dari hook pembuka yang kuat, berakhir pas di akhir kalimat.
-    Balas HANYA JSON array murni tanpa markdown: [{{"start": 12.0, "end": 45.5, "judul": "Judul Hook Menarik"}}]
+    Syarat: Durasi 20-45 detik, mulai dari hook pembuka yang kuat, berakhir pas di akhir kalimat.
+    Balas HANYA JSON array murni tanpa markdown: [{{"start": 12.0, "end": 42.5, "judul": "Judul Hook Menarik"}}]
     Transkrip:\n{transkrip[:20000]}
     """
     client = genai.Client(api_key=api_key)
@@ -170,5 +219,6 @@ def cari_klip_cadangan(segments, jumlah_klip):
             idx += 1
             end_t = segments[idx]["end"]
         clips.append({"start": start_t, "end": end_t, "judul": judul_t})
-        idx += 4
+        idx += 5
     return clips
+
