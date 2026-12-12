@@ -4,16 +4,17 @@ from utils import (
     load_whisper_model,
     bersihkan_file_lama,
     download_audio_dulu,
-    download_video_utama,
+    download_potongan_video,
+    download_video_full_fallback,
     buat_file_srt,
-    deteksi_posisi_wajah,
+    deteksi_posisi_wajah_cepat,
     cari_klip_gemini,
     cari_klip_cadangan,
 )
 
 st.set_page_config(page_title="Cliper Pro AI Turbo", page_icon="⚡", layout="centered")
-st.title("⚡ Cliper Pro AI")
-st.caption("100% Gratis • Anti-403 Fallback • AI Hook • Face Tracking • Auto Subtitle")
+st.title("⚡ Cliper Pro AI (Mode Kilat)")
+st.caption("100% Gratis • Potong Langsung Tanpa Download Full • AI Hook • Face Tracking")
 
 @st.cache_resource
 def get_whisper():
@@ -27,14 +28,14 @@ with st.sidebar:
     uploaded_cookie = st.file_uploader(
         "Upload cookies.txt (Opsional)",
         type=["txt"],
-        help="Gunakan jika YouTube masih meminta verifikasi bot"
+        help="Gunakan jika YouTube memblokir unduhan"
     )
     
-    jumlah_klip = st.slider("Jumlah Klip Maksimal", 1, 5, 3)
+    jumlah_klip = st.slider("Jumlah Klip Maksimal", 1, 5, 2)
     pakai_sub = st.checkbox("Tempel Auto Subtitle", value=True)
     pakai_face = st.checkbox("Aktifkan Auto Face-Tracking", value=True)
 
-tab1, tab2 = st.tabs(["🔗 Dari Link YouTube", "📁 Upload Video MP4 (100% Anti-Blokir)"])
+tab1, tab2 = st.tabs(["🔗 Dari Link YouTube", "📁 Upload Video MP4"])
 
 with tab1:
     link = st.text_input("Paste Link YouTube di sini", placeholder="https://youtube.com...")
@@ -57,8 +58,7 @@ if st.button("⚡ Buat Klip Sekarang", type="primary", use_container_width=True)
             f.write(uploaded_cookie.getbuffer())
 
     try:
-        with st.status("Memproses video...", expanded=True) as status:
-            # Tentukan sumber video: Upload Manual atau Link YouTube
+        with st.status("Memproses dengan mode kilat...", expanded=True) as status:
             if uploaded_video is not None:
                 st.write("📂 **1/4** Membaca video yang di-upload...")
                 with open("video.mp4", "wb") as f:
@@ -67,20 +67,25 @@ if st.button("⚡ Buat Klip Sekarang", type="primary", use_container_width=True)
                 sumber_audio = "video.mp4"
                 mode_upload = True
             else:
-                st.write("🎵 **1/5** Mengambil audio YouTube (yt-dlp + fallback)...")
+                st.write("🎵 **1/4** Mengambil audio ringan dari YouTube...")
                 judul_asli, sumber_audio = download_audio_dulu(link.strip(), cookie_path)
                 mode_upload = False
 
-            st.write("🎙️ **2/5** Membuat transkrip suara...")
+            st.write("🎙️ **2/4** Transkrip cepat (melewati bagian hening)...")
             model = get_whisper()
-            raw_segments, _ = model.transcribe(sumber_audio, language="id")
+            raw_segments, _ = model.transcribe(
+                sumber_audio,
+                language="id",
+                beam_size=1,
+                vad_filter=True
+            )
             segments = [{"start": s.start, "end": s.end, "text": s.text} for s in raw_segments]
 
             if not segments:
                 st.error("Tidak ada dialog terdeteksi di video ini.")
                 st.stop()
 
-            st.write("🧠 **3/5** Mencari momen viral terbaik...")
+            st.write("🧠 **3/4** Mencari momen viral terbaik...")
             clips = []
             if gemini_key.strip():
                 try:
@@ -91,19 +96,36 @@ if st.button("⚡ Buat Klip Sekarang", type="primary", use_container_width=True)
             if not clips:
                 clips = cari_klip_cadangan(segments, jumlah_klip)
 
-            if not mode_upload:
-                st.write("📥 **4/5** Mengunduh video HD untuk dipotong...")
-                download_video_utama(link.strip(), cookie_path)
+            st.write("🎬 **4/4** Mengunduh potongan & merender klip 9:16...")
+            perlu_fallback_full = False
 
-            st.write("🎬 **5/5** Render 9:16, Face-Tracking & Subtitle...")
             for idx, c in enumerate(clips):
                 out_file = f"klip_{idx+1}.mp4"
                 srt_file = f"sub_{idx+1}.srt"
+                raw_part = f"raw_klip_{idx+1}.mp4"
+
+                if mode_upload:
+                    sumber_potong = "video.mp4"
+                    ss_args = ["-ss", str(c["start"]), "-to", str(c["end"])]
+                else:
+                    sukses_part = download_potongan_video(link.strip(), c["start"], c["end"], raw_part, cookie_path)
+                    if sukses_part:
+                        sumber_potong = raw_part
+                        ss_args = []
+                    else:
+                        if not perlu_fallback_full:
+                            download_video_full_fallback(link.strip(), cookie_path)
+                            perlu_fallback_full = True
+                        sumber_potong = "video.mp4"
+                        ss_args = ["-ss", str(c["start"]), "-to", str(c["end"])]
 
                 if pakai_face:
-                    crop_w, height, crop_x = deteksi_posisi_wajah("video.mp4", c["start"], c["end"])
+                    if ss_args:
+                        crop_w, height, crop_x = deteksi_posisi_wajah_cepat(sumber_potong, c["start"], c["end"])
+                    else:
+                        crop_w, height, crop_x = deteksi_posisi_wajah_cepat(sumber_potong)
                 else:
-                    cap = cv2.VideoCapture("video.mp4")
+                    cap = cv2.VideoCapture(sumber_potong)
                     w_vid = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
                     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
                     cap.release()
@@ -117,12 +139,16 @@ if st.button("⚡ Buat Klip Sekarang", type="primary", use_container_width=True)
                     vf += f",subtitles={srt_file}:force_style='{style}'"
 
                 cmd = [
-                    "ffmpeg", "-y", "-ss", str(c["start"]), "-to", str(c["end"]),
-                    "-i", "video.mp4", "-vf", vf, "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", out_file
+                    "ffmpeg", "-y", *ss_args,
+                    "-i", sumber_potong,
+                    "-vf", vf,
+                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
+                    "-c:a", "aac", "-b:a", "128k",
+                    out_file
                 ]
                 subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-            status.update(label="✅ Semua klip berhasil dibuat!", state="complete", expanded=False)
+            status.update(label="✅ Selesai dalam mode kilat!", state="complete", expanded=False)
 
         st.success(f"Berhasil membuat **{len(clips)} klip** dari: *{judul_asli}*")
         for idx, c in enumerate(clips):
