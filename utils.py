@@ -1,4 +1,5 @@
 import yt_dlp
+from pytubefix import YouTube
 from faster_whisper import WhisperModel
 from google import genai
 import cv2
@@ -8,7 +9,7 @@ def load_whisper_model():
     return WhisperModel("tiny", device="cpu", compute_type="int8")
 
 def bersihkan_file_lama():
-    pola = ["klip_*.mp4", "sub_*.srt", "video.mp4", "audio_saja.m4a", "audio_saja.webm", "audio_saja.mp3"]
+    pola = ["klip_*.mp4", "sub_*.srt", "video.mp4", "audio_saja.*", "vid_fb.mp4", "aud_fb.m4a"]
     for p in pola:
         for f in glob.glob(p):
             try:
@@ -16,31 +17,88 @@ def bersihkan_file_lama():
             except OSError:
                 pass
 
-def download_audio_dulu(url):
-    ydl_opts = {
-        "format": "bestaudio[ext=m4a]/bestaudio",
-        "outtmpl": "audio_saja.%(ext)s",
+def _base_ydl_opts(cookie_file=None):
+    opts = {
         "quiet": True,
         "no_warnings": True,
         "nocheckcertificate": True,
+        "retries": 5,
+        "fragment_retries": 5,
+        "geo_bypass": True,
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android_vr", "ios", "tv", "web"]
+            }
+        },
+        "http_headers": {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        },
     }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        judul = info.get("title", "Video YouTube")
-        file_audio = ydl.prepare_filename(info)
-        return judul, file_audio
+    if cookie_file and os.path.exists(cookie_file):
+        opts["cookiefile"] = cookie_file
+    return opts
 
-def download_video_utama(url):
-    ydl_opts = {
-        "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best",
-        "outtmpl": "video.mp4",
-        "merge_output_format": "mp4",
-        "quiet": True,
-        "no_warnings": True,
-        "nocheckcertificate": True,
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
+def download_audio_dulu(url, cookie_file=None):
+    # Cara 1: yt-dlp dengan rotasi player_client anti-403
+    try:
+        ydl_opts = _base_ydl_opts(cookie_file)
+        ydl_opts.update({
+            "format": "bestaudio[ext=m4a]/bestaudio/best",
+            "outtmpl": "audio_saja.%(ext)s",
+        })
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            judul = info.get("title", "Video YouTube")
+            file_audio = ydl.prepare_filename(info)
+            if os.path.exists(file_audio):
+                return judul, file_audio
+    except Exception:
+        pass
+
+    # Cara 2 (Cadangan otomatis jika yt-dlp kena 403): pytubefix PO Token
+    yt = YouTube(url, use_po_token=True)
+    a_stream = yt.streams.filter(only_audio=True).order_by("abr").desc().first()
+    if not a_stream:
+        raise RuntimeError("Gagal mengambil audio YouTube. Coba upload cookies.txt atau upload video MP4 langsung.")
+    a_stream.download(filename="audio_saja.m4a")
+    return yt.title, "audio_saja.m4a"
+
+def download_video_utama(url, cookie_file=None):
+    # Cara 1: yt-dlp maksimal 720p
+    try:
+        ydl_opts = _base_ydl_opts(cookie_file)
+        ydl_opts.update({
+            "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best",
+            "outtmpl": "video.mp4",
+            "merge_output_format": "mp4",
+        })
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([url])
+        if os.path.exists("video.mp4"):
+            return
+    except Exception:
+        pass
+
+    # Cara 2 (Cadangan otomatis jika yt-dlp kena 403): pytubefix
+    yt = YouTube(url, use_po_token=True)
+    v_stream = yt.streams.filter(adaptive=True, file_extension="mp4", only_video=True).order_by("resolution").desc().first()
+    a_stream = yt.streams.filter(only_audio=True).order_by("abr").desc().first()
+
+    if v_stream and a_stream:
+        v_stream.download(filename="vid_fb.mp4")
+        a_stream.download(filename="aud_fb.m4a")
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", "vid_fb.mp4", "-i", "aud_fb.m4a", "-c:v", "copy", "-c:a", "aac", "video.mp4"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True
+        )
+        return
+
+    p_stream = yt.streams.filter(progressive=True, file_extension="mp4").order_by("resolution").desc().first()
+    if p_stream:
+        p_stream.download(filename="video.mp4")
+        return
+
+    raise RuntimeError("YouTube memblokir unduhan (403 Forbidden). Gunakan tab 'Upload Video MP4' atau pasang cookies.txt.")
 
 def format_waktu_srt(detik):
     jam = int(detik // 3600)
