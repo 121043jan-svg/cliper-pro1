@@ -205,7 +205,7 @@ def cari_klip_gemini(segments, tema, jumlah_klip, api_key):
     Transkrip:\n{transkrip[:20000]}
     """
     client = genai.Client(api_key=api_key)
-    res = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+    res = client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt)
     match = re.search(r"\[.*\]", res.text, re.DOTALL)
     return json.loads(match.group(0)) if match else []
 
